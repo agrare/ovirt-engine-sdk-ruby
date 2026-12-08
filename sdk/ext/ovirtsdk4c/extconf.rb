@@ -29,6 +29,9 @@ elsif !pkg_config('libxml2')
   raise 'The "libxml2" package isn\'t available.'
 end
 
+# Used to find the libxml2 functions in the same shared object as the XML writer:
+have_header('dlfcn.h')
+
 # Check if "libcurl" is available:
 curl_config = find_executable('curl-config')
 if curl_config

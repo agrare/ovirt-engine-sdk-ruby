@@ -16,6 +16,13 @@ limitations under the License.
 
 #include <ruby.h>
 
+#ifdef HAVE_DLFCN_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#endif
+
 #include <libxml/xmlwriter.h>
 
 #include "ov_module.h"
@@ -29,6 +36,44 @@ VALUE ov_xml_writer_class;
 static ID STRING_ID;
 static ID STRING_IO_ID;
 static ID WRITE_ID;
+
+/* The functions used to create and close the libxml output buffer. By default they are the ones that the dynamic linker
+   resolved, but see ov_xml_writer_resolve_buffer_functions: */
+typedef xmlOutputBufferPtr (*ov_create_io_func)(xmlOutputWriteCallback, xmlOutputCloseCallback, void*,
+    xmlCharEncodingHandlerPtr);
+typedef int (*ov_close_func)(xmlOutputBufferPtr);
+static ov_create_io_func ov_output_buffer_create_io = xmlOutputBufferCreateIO;
+static ov_close_func ov_output_buffer_close = xmlOutputBufferClose;
+
+/* Other extensions, in particular Nokogiri, embed their own copy of libxml2 and export its symbols. If one of them is
+   loaded before this extension, then the dynamic linker may resolve some of the libxml2 functions that we use to that
+   copy and others (like the ones of the text writer, which Nokogiri doesn't include) to the system libxml2. Mixing
+   them is not safe, because the layout of the output buffer changes between versions of libxml2, and it results in
+   crashes. To avoid that we look up the output buffer functions in the same shared object that provides the text
+   writer functions. */
+static void ov_xml_writer_resolve_buffer_functions(void) {
+#ifdef HAVE_DLFCN_H
+    Dl_info info;
+    void* handle;
+    void* create_io;
+    void* close;
+
+    if (dladdr((void*) xmlNewTextWriter, &info) == 0 || info.dli_fname == NULL) {
+        return;
+    }
+    handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == NULL) {
+        return;
+    }
+    create_io = dlsym(handle, "xmlOutputBufferCreateIO");
+    close = dlsym(handle, "xmlOutputBufferClose");
+    if (create_io != NULL && close != NULL) {
+        ov_output_buffer_create_io = (ov_create_io_func) create_io;
+        ov_output_buffer_close = (ov_close_func) close;
+    }
+    dlclose(handle);
+#endif
+}
 
 static void ov_xml_writer_check_closed(ov_xml_writer_object* ptr) {
     if (ptr->writer == NULL) {
@@ -150,7 +195,7 @@ static VALUE ov_xml_writer_initialize(int argc, VALUE* argv, VALUE self) {
     }
 
     /* Create the libxml buffer that writes to the IO object: */
-    buffer = xmlOutputBufferCreateIO(ov_xml_writer_callback, NULL, ptr, NULL);
+    buffer = ov_output_buffer_create_io(ov_xml_writer_callback, NULL, ptr, NULL);
     if (buffer == NULL) {
         rb_raise(ov_error_class, "Can't create XML buffer");
     }
@@ -158,7 +203,7 @@ static VALUE ov_xml_writer_initialize(int argc, VALUE* argv, VALUE self) {
     /* Create the libxml writer: */
     ptr->writer = xmlNewTextWriter(buffer);
     if (ptr->writer == NULL) {
-        xmlOutputBufferClose(buffer);
+        ov_output_buffer_close(buffer);
         rb_raise(ov_error_class, "Can't create XML writer");
     }
 
@@ -277,6 +322,9 @@ static VALUE ov_xml_writer_close(VALUE self) {
 void ov_xml_writer_define(void) {
     /* Load required modules: */
     rb_require("stringio");
+
+    /* Find the output buffer functions that match the text writer functions: */
+    ov_xml_writer_resolve_buffer_functions();
 
     /* Define the class: */
     ov_xml_writer_class = rb_define_class_under(ov_module, "XmlWriter", rb_cObject);
